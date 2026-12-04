@@ -1,7 +1,8 @@
-using Microsoft.AspNetCore.Mvc.Rendering;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using Biblioteca.Models;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Rendering;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.ML;
 using System.Diagnostics;
 
 public class BooksController : Controller
@@ -222,5 +223,21 @@ public class BooksController : Controller
         ViewData["GenreID"] = new SelectList(
             _context.Genre.OrderBy(g => g.Name),
             "ID", "Name", genreId);
+    }
+
+    public record SuggestGenreRequest(string Description);
+
+    [HttpPost]
+    public IActionResult SuggestGenre(
+        [FromBody] SuggestGenreRequest req,
+        [FromServices] PredictionEnginePool<BookText, GenrePrediction> pool)
+    {
+        if (string.IsNullOrWhiteSpace(req.Description))
+            return BadRequest("Descrierea este goală.");
+
+        var p = pool.Predict("GenreClassifier",
+            new BookText { Description = req.Description });
+
+        return Json(new { genre = p.Genre, confidence = p.Score.Max() });
     }
 }
