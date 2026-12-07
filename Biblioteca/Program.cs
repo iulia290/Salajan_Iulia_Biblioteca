@@ -34,7 +34,11 @@ builder.Services
         filePath: "MLModels/GenreClassifier.zip",
         watchForChanges: true);
 
+builder.Services.AddGrpc();
+builder.Services.AddScoped<RecommendationService>();
+
 var app = builder.Build();
+app.MapGrpcService<RecommenderGrpcService>();
 app.MapLibraryApi();
 app.MapPost("/api/v2/books/{id:int}/pitch", async (int id, LibraryContext db, IChatClient ai) =>
 {
