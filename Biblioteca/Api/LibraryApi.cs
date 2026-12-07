@@ -17,6 +17,23 @@ public static class LibraryApi
     {
         var books = app.MapGroup("/api/v2/books").WithTags("Books · Minimal API");
 
+        // Catalog pentru generarea embeddings
+        books.MapGet("/catalog", async (LibraryContext db) =>
+        {
+            var catalog = await db.Book
+                .AsNoTracking()
+                .OrderBy(b => b.ID)
+                .Select(b => new
+                {
+                    BookId = b.ID,
+                    b.Title,
+                    b.Description
+                })
+                .ToListAsync();
+
+            return Results.Ok(catalog);
+        });
+
         // Lista cartilor
         books.MapGet("/", async (string? genre, int? page, LibraryContext db) =>
         {
