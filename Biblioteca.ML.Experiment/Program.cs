@@ -252,79 +252,98 @@ foreach (var book in newBooks)
     Console.WriteLine($"Carte noua: {book.BookId} - {book.Title}");
 }
 
-// 4. Batch embedding inference
+// 4. Embedding caching
 
-Console.WriteLine("\n=== C2 - EMBEDDING GENERATION ===");
-
-var descriptions = validBooks
-    .Select(b => b.Description!)
-    .ToArray();
-
-using var batchResponse = await httpClient.PostAsJsonAsync(
-    "http://localhost:11434/api/embed",
-    new
+var cacheKey = JsonSerializer.Serialize(new
+{
+    model = "bge-m3",
+    books = validBooks.Select(b => new
     {
-        model = "bge-m3",
-        input = descriptions
-    });
+        b.BookId,
+        b.Description
+    }).OrderBy(b => b.BookId)
+});
 
-batchResponse.EnsureSuccessStatusCode();
+string cachePath = "book-embeddings.json";
+string cacheKeyPath = "book-embeddings-key.json";
 
-var batchResult = await batchResponse.Content
-    .ReadFromJsonAsync<EmbeddingResponse>()
-    ?? throw new Exception("Embeddings indisponibile.");
+Dictionary<float, float[]> bookEmbeddings;
 
-Console.WriteLine(
-    $"Vectori generati: {batchResult.Embeddings.Length}");
-
-// 5. Embedding validation
-
-if (batchResult.Embeddings.Length != validBooks.Count)
+if (File.Exists(cachePath) &&
+    File.Exists(cacheKeyPath) &&
+    await File.ReadAllTextAsync(cacheKeyPath) == cacheKey)
 {
-    throw new Exception("Numar incorect de embeddings.");
+    var json = await File.ReadAllTextAsync(cachePath);
+
+    bookEmbeddings = JsonSerializer
+        .Deserialize<Dictionary<float, float[]>>(json)
+        ?? throw new Exception("Cache invalid.");
+
+    Console.WriteLine("\nEmbeddings incarcate din cache.");
+}
+else
+{
+    Console.WriteLine("\nGenerare embeddings...");
+
+    var descriptions = validBooks
+        .Select(b => b.Description!)
+        .ToArray();
+
+    using var response = await httpClient.PostAsJsonAsync(
+        "http://localhost:11434/api/embed",
+        new
+        {
+            model = "bge-m3",
+            input = descriptions
+        });
+
+    response.EnsureSuccessStatusCode();
+
+    var result = await response.Content
+        .ReadFromJsonAsync<EmbeddingResponse>()
+        ?? throw new Exception("Embeddings indisponibile.");
+
+    if (result.Embeddings.Length != validBooks.Count)
+        throw new Exception("Numar incorect de vectori.");
+
+    bookEmbeddings = new Dictionary<float, float[]>();
+
+    for (int i = 0; i < validBooks.Count; i++)
+    {
+        bookEmbeddings.Add(
+            (float)validBooks[i].BookId,
+            result.Embeddings[i]);
+    }
+
+    // Validare inainte de salvare
+    if (bookEmbeddings.Values.Any(v =>
+        v.Length != 1024 ||
+        v.Any(x => !float.IsFinite(x)) ||
+        v.All(x => x == 0)))
+    {
+        throw new Exception("Embedding invalid.");
+    }
+
+    await File.WriteAllTextAsync(
+        cachePath,
+        JsonSerializer.Serialize(bookEmbeddings));
+
+    await File.WriteAllTextAsync(cacheKeyPath, cacheKey);
+
+    Console.WriteLine("Embeddings generate si salvate.");
 }
 
-if (batchResult.Embeddings.Any(v =>
-    v.Length != 1024 ||
-    v.Any(x => !float.IsFinite(x)) ||
-    v.All(x => x == 0)))
+// Validare inclusiv pentru vectorii din cache
+if (!catalogIds.SetEquals(bookEmbeddings.Keys) ||
+    bookEmbeddings.Values.Any(v =>
+        v.Length != 1024 ||
+        v.Any(x => !float.IsFinite(x)) ||
+        v.All(x => x == 0)))
 {
-    throw new Exception("Embedding invalid.");
+    throw new Exception("Embeddings invalide.");
 }
 
-Console.WriteLine("Validarea vectorilor: OK");
-Console.WriteLine("Dimensionalitate: 1024");
-
-// 6. Asocierea embeddings cu BookId
-
-var bookEmbeddings = new Dictionary<float, float[]>();
-
-for (int i = 0; i < validBooks.Count; i++)
-{
-    bookEmbeddings.Add(
-        (float)validBooks[i].BookId,
-        batchResult.Embeddings[i]);
-}
-
-Console.WriteLine(
-    $"Carti cu embeddings: {bookEmbeddings.Count}");
-
-// 7. Salvarea embeddings
-
-var embeddingsJson = JsonSerializer.Serialize(
-    bookEmbeddings);
-
-await File.WriteAllTextAsync(
-    "book-embeddings.json",
-    embeddingsJson);
-
-Console.WriteLine("Embeddings salvate cu succes.");
-
-Console.WriteLine(
-    Path.GetFullPath("book-embeddings.json"));
-
-Console.WriteLine("\nEnter pentru a inchide consola...");
-Console.ReadLine();
+Console.WriteLine($"Carti cu embeddings: {bookEmbeddings.Count}");
 
 public class BookRating
 {
