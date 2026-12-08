@@ -37,6 +37,10 @@ builder.Services
 builder.Services.AddGrpc();
 builder.Services.AddScoped<RecommendationService>();
 
+builder.Services.AddMcpServer()
+    .WithHttpTransport()
+    .WithToolsFromAssembly();
+
 var app = builder.Build();
 app.MapGrpcService<RecommenderGrpcService>();
 app.MapLibraryApi();
@@ -96,6 +100,8 @@ app.MapGet("/api/v2/readers/{id:int}/recommendations",
     })
 .WithTags("Recomandări");
 
+
+app.MapMcp("/mcp");
 
 if (app.Environment.IsDevelopment())
 {
