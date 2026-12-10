@@ -3,7 +3,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.ML;
 using Microsoft.ML.Trainers;
 
-public class RecommenderTrainer(LibraryContext db, IWebHostEnvironment env)
+public class RecommenderTrainer(
+    LibraryContext db, IWebHostEnvironment env)
 {
     public async Task<(double Rmse, int Count)> TrainAsync()
     {
@@ -19,27 +20,40 @@ public class RecommenderTrainer(LibraryContext db, IWebHostEnvironment env)
 
         IDataView data = ml.Data.LoadFromEnumerable(ratings);
 
-        var split = ml.Data.TrainTestSplit(data, testFraction: 0.2);
+        var split = ml.Data.TrainTestSplit(
+            data, testFraction: 0.2);
 
+        // Configuratia castigatoare C1
         var options = new MatrixFactorizationTrainer.Options
         {
             MatrixColumnIndexColumnName = "UserKey",
             MatrixRowIndexColumnName = "BookKey",
             LabelColumnName = "Label",
-            NumberOfIterations = 5,
-            ApproximationRank = 4
+            NumberOfIterations = 20,
+            ApproximationRank = 16
         };
 
-        var pipeline = ml.Transforms.Conversion.MapValueToKey("UserKey", "UserId")
-            .Append(ml.Transforms.Conversion.MapValueToKey("BookKey", "BookId"))
-            .Append(ml.Recommendation().Trainers.MatrixFactorization(options));
+        var pipeline = ml.Transforms.Conversion
+            .MapValueToKey("UserKey", "UserId")
+            .Append(ml.Transforms.Conversion
+                .MapValueToKey("BookKey", "BookId"))
+            .Append(ml.Recommendation()
+                .Trainers.MatrixFactorization(options));
 
-        ITransformer model = pipeline.Fit(split.TrainSet);
+        // Model pentru evaluarea performantei
+        ITransformer evaluationModel =
+            pipeline.Fit(split.TrainSet);
 
-        var m = ml.Regression.Evaluate(model.Transform(split.TestSet));
+        var m = ml.Regression.Evaluate(
+            evaluationModel.Transform(split.TestSet));
 
-        ml.Model.Save(model, data.Schema,
-            Path.Combine(env.ContentRootPath, "MLModels", "BookRecommender.zip"));
+        // Model final antrenat pe toate evaluarile
+        ITransformer finalModel = pipeline.Fit(data);
+
+        // Salvarea modelului pentru inferenta
+        ml.Model.Save(finalModel, data.Schema,
+            Path.Combine(env.ContentRootPath,
+                "MLModels", "BookRecommender.zip"));
 
         return (m.RootMeanSquaredError, ratings.Count);
     }
