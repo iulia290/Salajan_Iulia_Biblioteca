@@ -194,7 +194,8 @@ Console.WriteLine($"Precision@{k}: {precisionC1:P2}");
 
 
 // C2 - Content-Based Filtering
-
+const string embeddingModel = "embeddinggemma";
+const int embeddingDimension = 768;
 // 1.Data ingestion
 using var httpClient = new HttpClient();
 
@@ -256,7 +257,8 @@ foreach (var book in newBooks)
 
 var cacheKey = JsonSerializer.Serialize(new
 {
-    model = "bge-m3",
+    model = embeddingModel,
+    dimension = embeddingDimension,
     books = validBooks.Select(b => new
     {
         b.BookId,
@@ -293,7 +295,7 @@ else
         "http://localhost:11434/api/embed",
         new
         {
-            model = "bge-m3",
+            model = embeddingModel,
             input = descriptions
         });
 
@@ -317,7 +319,7 @@ else
 
     // Validare inainte de salvare
     if (bookEmbeddings.Values.Any(v =>
-        v.Length != 1024 ||
+        v.Length != embeddingDimension ||
         v.Any(x => !float.IsFinite(x)) ||
         v.All(x => x == 0)))
     {
@@ -336,14 +338,328 @@ else
 // Validare inclusiv pentru vectorii din cache
 if (!catalogIds.SetEquals(bookEmbeddings.Keys) ||
     bookEmbeddings.Values.Any(v =>
-        v.Length != 1024 ||
+        v.Length != embeddingDimension ||
         v.Any(x => !float.IsFinite(x)) ||
         v.All(x => x == 0)))
 {
     throw new Exception("Embeddings invalide.");
 }
 
-Console.WriteLine($"Carti cu embeddings: {bookEmbeddings.Count}");
+
+// C2 - User Profiling
+
+var likedBooksByUser = trainRatings
+    .Where(r => r.Rating >= relevanceThreshold)
+    .Where(r => bookEmbeddings.ContainsKey(r.BookId))
+    .GroupBy(r => r.UserId)
+    .ToDictionary(
+        g => g.Key,
+        g => g.Select(r => r.BookId).ToList()
+    );
+
+Console.WriteLine("\n=== C2 - USER PROFILING ===");
+
+Console.WriteLine(
+    $"Cititori cu preferinte pozitive: {likedBooksByUser.Count}");
+
+Console.WriteLine(
+    $"Cititori fara preferinte pozitive: " +
+    $"{knownUsers.Count - likedBooksByUser.Count}");
+
+
+// Construirea profilurilor semantice
+var userProfiles = new Dictionary<float, float[]>();
+
+foreach (var entry in likedBooksByUser)
+{
+    var userId = entry.Key;
+    var likedBookIds = entry.Value;
+
+    var profile = new float[embeddingDimension];
+
+    foreach (var bookId in likedBookIds)
+    {
+        var embedding = bookEmbeddings[bookId];
+
+        for (int d = 0; d < embeddingDimension; d++)
+        {
+            profile[d] += embedding[d];
+        }
+    }
+
+    for (int d = 0; d < embeddingDimension; d++)
+    {
+        profile[d] /= likedBookIds.Count;
+    }
+
+    userProfiles.Add(userId, profile);
+}
+
+// Fallback - popularitate carti
+var popularityScores = trainRatings
+    .Where(r => r.Rating >= relevanceThreshold)
+    .GroupBy(r => r.BookId)
+    .ToDictionary(
+        g => g.Key,
+        g => g.Count()
+    );
+
+Console.WriteLine($"Profiluri generate: {userProfiles.Count}");
+
+// C2 - Evaluare Precision@K
+var precisionsC2 = new List<double>();
+int fallbackCount = 0;
+
+foreach (var userGroup in testRatings.GroupBy(r => r.UserId))
+{
+    var userId = userGroup.Key;
+
+    // Cartile deja evaluate in train
+    var seenBooks = trainRatings
+        .Where(r => r.UserId == userId)
+        .Select(r => r.BookId)
+        .ToHashSet();
+
+    // Cartile relevante din test
+    var relevantBooks = userGroup
+        .Where(r => r.Rating >= relevanceThreshold)
+        .Select(r => r.BookId)
+        .ToHashSet();
+
+    // Cartile candidate
+    var candidates = allBookIds
+        .Where(id => !seenBooks.Contains(id))
+        .ToList();
+
+    // Conditii de eligibilitate 
+    if (!knownUsers.Contains(userId) ||
+        relevantBooks.Count == 0 ||
+        candidates.Count < k)
+        continue;
+
+    // Verificarea profilului semantic
+    bool hasProfile =
+        userProfiles.TryGetValue(userId, out var profile)
+        && profile.Any(x => x != 0);
+
+    if (!hasProfile)
+        fallbackCount++;
+
+    // Generarea recomandarilor
+    var recommendations = candidates
+        .Select(bookId => new
+        {
+            BookId = bookId,
+
+            Score = hasProfile
+                ? CosineSimilarity(
+                    profile!,
+                    bookEmbeddings[bookId])
+                : popularityScores.GetValueOrDefault(bookId, 0)
+        })
+        .OrderByDescending(r => r.Score)
+        .ThenBy(r => r.BookId)
+        .Take(k)
+        .ToList();
+
+    // Calcularea preciziei
+    int hits = recommendations.Count(r =>
+        relevantBooks.Contains(r.BookId));
+
+    double precision = (double)hits / k;
+
+    precisionsC2.Add(precision);
+}
+
+double precisionC2 = precisionsC2.Average();
+
+Console.WriteLine("\n=== C2 - PRECISION ===");
+Console.WriteLine($"Cititori evaluati: {precisionsC2.Count}");
+Console.WriteLine($"Cititori cu fallback: {fallbackCount}");
+Console.WriteLine($"Precision@{k}: {precisionC2:P2}");
+
+
+// Cosine Similarity function
+static double CosineSimilarity(float[] a, float[] b)
+{
+    if (a.Length != b.Length)
+        throw new ArgumentException("Dimensiuni diferite.");
+
+    double dotProduct = 0;
+    double normA = 0;
+    double normB = 0;
+
+    for (int i = 0; i < a.Length; i++)
+    {
+        dotProduct += (double)a[i] * b[i];
+        normA += (double)a[i] * a[i];
+        normB += (double)b[i] * b[i];
+    }
+
+    if (normA == 0 || normB == 0)
+        throw new ArgumentException("Vector cu norma zero.");
+
+    return dotProduct /
+        (Math.Sqrt(normA) * Math.Sqrt(normB));
+}
+
+Console.WriteLine("\n=== COSINE SIMILARITY TEST ===");
+
+float[] vectorA = { 1f, 0f };
+float[] vectorB = { 1f, 0f };
+float[] vectorC = { 0f, 1f };
+float[] vectorD = { -1f, 0f };
+
+Console.WriteLine(
+    $"Identici: {CosineSimilarity(vectorA, vectorB):0.00}");
+
+Console.WriteLine(
+    $"Perpendiculari: {CosineSimilarity(vectorA, vectorC):0.00}");
+
+Console.WriteLine(
+    $"Opusi: {CosineSimilarity(vectorA, vectorD):0.00}");
+
+//Min-Max function (normalizare scoruri)
+static double MinMaxNormalize(
+    double value, double min, double max)
+{
+    if (max == min)
+        return 0.5;
+
+    return (value - min) / (max - min);
+}
+
+Console.WriteLine("\n=== MIN-MAX NORMALIZATION TEST ===");
+
+Console.WriteLine(
+    $"Minim: {MinMaxNormalize(2.0, 2.0, 5.0):0.00}");
+
+Console.WriteLine(
+    $"Maxim: {MinMaxNormalize(5.0, 2.0, 5.0):0.00}");
+
+Console.WriteLine(
+    $"Mijloc: {MinMaxNormalize(3.5, 2.0, 5.0):0.00}");
+
+Console.WriteLine(
+    $"Valori constante: {MinMaxNormalize(3.5, 3.5, 3.5):0.00}");
+
+
+// C3 - Hybrid Recommender
+const double alpha = 0.5;
+
+var precisionsC3 = new List<double>();
+
+foreach (var userGroup in testRatings.GroupBy(r => r.UserId))
+{
+    var userId = userGroup.Key;
+
+    // Cartile deja evaluate
+    var seenBooks = trainRatings
+        .Where(r => r.UserId == userId)
+        .Select(r => r.BookId)
+        .ToHashSet();
+
+    // Cartile relevante din test
+    var relevantBooks = userGroup
+        .Where(r => r.Rating >= relevanceThreshold)
+        .Select(r => r.BookId)
+        .ToHashSet();
+
+    // Cartile candidate
+    var candidates = allBookIds
+        .Where(id => !seenBooks.Contains(id))
+        .ToList();
+
+    // Conditiile de eligibilitate
+    if (!knownUsers.Contains(userId) ||
+        relevantBooks.Count == 0 ||
+        candidates.Count < k)
+        continue;
+
+    // Verificarea profilului semantic
+    bool hasProfile =
+        userProfiles.TryGetValue(userId, out var profile)
+        && profile.Any(x => x != 0);
+
+    // Calcularea scorurilor C1 si C2
+    var scores = candidates
+        .Select(bookId => new
+        {
+            BookId = bookId,
+
+            ScoreC1 = engine.Predict(new BookRating
+            {
+                UserId = userId,
+                BookId = bookId
+            }).Score,
+
+            ScoreC2 = hasProfile
+                ? CosineSimilarity(
+                    profile!,
+                    bookEmbeddings[bookId])
+                : popularityScores.GetValueOrDefault(bookId, 0)
+        })
+        .ToList();
+
+    // Minimul si maximul pentru fiecare metoda
+    double minC1 = scores.Min(s => s.ScoreC1);
+    double maxC1 = scores.Max(s => s.ScoreC1);
+
+    double minC2 = scores.Min(s => s.ScoreC2);
+    double maxC2 = scores.Max(s => s.ScoreC2);
+
+    // Normalizarea si combinarea scorurilor
+    var recommendations = scores
+        .Select(s => new
+        {
+            s.BookId,
+
+            Score = alpha *
+                MinMaxNormalize(s.ScoreC1, minC1, maxC1)
+                + (1 - alpha) *
+                MinMaxNormalize(s.ScoreC2, minC2, maxC2)
+        })
+        .OrderByDescending(r => r.Score)
+        .ThenBy(r => r.BookId)
+        .Take(k)
+        .ToList();
+
+    // Calcularea preciziei
+    int hits = recommendations.Count(r =>
+        relevantBooks.Contains(r.BookId));
+
+    double precision = (double)hits / k;
+
+    precisionsC3.Add(precision);
+}
+
+double precisionC3 = precisionsC3.Average();
+
+Console.WriteLine("\n=== C3 - HYBRID RECOMMENDER ===");
+Console.WriteLine($"Pondere C1: {alpha:P0}");
+Console.WriteLine($"Pondere C2: {1 - alpha:P0}");
+Console.WriteLine($"Cititori evaluati: {precisionsC3.Count}");
+Console.WriteLine($"Precision@{k}: {precisionC3:P2}");
+
+
+Console.WriteLine("\n=== FINAL COMPARISON ===");
+Console.WriteLine(
+    $"C1 - Matrix Factorization: {precisionC1:P2}");
+Console.WriteLine(
+    $"C2 - Content-Based: {precisionC2:P2}");
+Console.WriteLine(
+    $"C3 - Hybrid Recommender: {precisionC3:P2}");
+Console.WriteLine(
+    $"Diferenta C3 - C1: " +
+    $"{(precisionC3 - precisionC1) * 100:0.00} pp");
+Console.WriteLine(
+    $"Diferenta C3 - C2: " +
+    $"{(precisionC3 - precisionC2) * 100:0.00} pp");
+
+
+Console.WriteLine("\nApasa Enter pentru a inchide consola...");
+Console.ReadLine();
+
 
 public class BookRating
 {
